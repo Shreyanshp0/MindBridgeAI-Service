@@ -107,6 +107,7 @@ async def request_logging(request: Request, call_next):
     return response
 
 
+@app.get("/")
 @app.get("/health")
 async def health():
     return {"status": "ok"}
