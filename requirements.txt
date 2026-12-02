@@ -13,3 +13,4 @@ langgraph>=0.2.0
 pypdf>=5.0.0
 docx2txt>=0.8
 tiktoken>=0.8.0
+livekit-agents[silero]==1.8.13

@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import logging
@@ -5,14 +6,19 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.graph import compute_confidence, get_rag_graph, retrieve_node, stream_rag_ask
-from app.rag_store import get_vector_store, ingest_document
+from app.rag_store import (
+    get_qdrant_client,
+    get_vector_store,
+    ingest_document,
+    list_knowledge_gaps,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("mindbridge.rag")
@@ -24,8 +30,20 @@ def log_failure(event: str, request_id: str, exc: Exception, **fields):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if len(settings.service_api_key) < 32 or settings.service_api_key.startswith("replace-") or not settings.groq_api_key or settings.groq_api_key.startswith("replace-"):
-        raise RuntimeError("SERVICE_API_KEY (at least 32 characters) and GROQ_API_KEY must be configured")
+    provider_key = {
+        "groq": settings.groq_api_key,
+        "gemini": settings.gemini_api_key,
+    }.get(settings.text_llm_provider, "")
+    if (
+        len(settings.service_api_key) < 32
+        or settings.service_api_key.startswith("replace-")
+        or not provider_key
+        or provider_key.startswith("replace-")
+    ):
+        raise RuntimeError(
+            "SERVICE_API_KEY (at least 32 characters) and the configured text LLM key "
+            "must be configured"
+        )
     get_vector_store()
     yield
 
@@ -132,6 +150,59 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/health/ready")
+async def readiness():
+    llm_key = (
+        settings.groq_api_key
+        if settings.text_llm_provider == "groq"
+        else settings.gemini_api_key
+    )
+    livekit_values = (
+        settings.livekit_url,
+        settings.livekit_api_key,
+        settings.livekit_api_secret,
+    )
+    checks = {
+        "qdrant": False,
+        "llm": bool(llm_key and not llm_key.startswith("replace-")),
+        "livekit": all(value and not value.startswith("replace-") for value in livekit_values),
+    }
+    try:
+        get_qdrant_client().get_collection(settings.qdrant_collection)
+        checks["qdrant"] = True
+    except Exception as exc:
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "readiness_check_failed",
+                    "check": "qdrant",
+                    "exceptionType": type(exc).__name__,
+                }
+            )
+        )
+    ready = all(checks.values())
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ready" if ready else "not_ready", "checks": checks},
+    )
+
+
+@app.get("/admin/knowledge-gaps", dependencies=[Depends(require_service_key)])
+async def knowledge_gaps(
+    request: Request,
+    limit: int = Query(
+        default=settings.knowledge_gaps_default_limit,
+        ge=1,
+        le=settings.knowledge_gaps_max_limit,
+    )
+):
+    try:
+        return {"items": await asyncio.to_thread(list_knowledge_gaps, limit)}
+    except Exception as exc:
+        log_failure("knowledge_gaps_failed", request.state.request_id, exc)
+        raise HTTPException(status_code=502, detail="Knowledge gap retrieval failed") from None
+
+
 @app.post("/ingest", dependencies=[Depends(require_service_key)])
 async def ingest(req: IngestRequest, request: Request, x_authenticated_user_id: str | None = Header(default=None, min_length=1, max_length=100)):
     if req.tenantType == "user" and not x_authenticated_user_id:
@@ -166,7 +237,7 @@ async def ask(req: AskRequest):
         "question": req.message.strip(),
         "recent_messages": history,
         "personal_context": req.context,
-        "model": settings.groq_model,
+        "model": settings.text_llm_model,
         "temperature": req.options.temperature,
         "max_tokens": req.options.maxTokens,
         "similarity_threshold": settings.ai_similarity_threshold,
@@ -201,8 +272,8 @@ async def ask(req: AskRequest):
         "answer": result.get("answer", ""),
         "sources": citations,
         "confidence": compute_confidence(citations, result.get("passing_count", 0)),
-        "model": settings.groq_model,
-        "provider": "groq",
+        "model": result.get("model", settings.text_llm_model),
+        "provider": result.get("provider", settings.text_llm_provider),
         "promptVersion": settings.prompt_version,
         "usage": result.get("usage", {}),
     }
@@ -211,7 +282,7 @@ async def ask(req: AskRequest):
 @app.post("/retrieve", dependencies=[Depends(require_service_key)])
 async def retrieve(req: RetrieveRequest, request: Request):
     try:
-        result = retrieve_node({
+        result = await retrieve_node({
             "user_id": req.userId,
             "conversation_type": req.conversationType,
             "question": req.query,

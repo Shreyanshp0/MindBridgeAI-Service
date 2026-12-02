@@ -1,0 +1,12 @@
+{
+  "openai/gpt-oss-20b": {
+    "context_window": 131072,
+    "reserve_output": 2048,
+    "max_prompt_tokens": 129024
+  },
+  "default": {
+    "context_window": 8192,
+    "reserve_output": 1024,
+    "max_prompt_tokens": 7168
+  }
+}

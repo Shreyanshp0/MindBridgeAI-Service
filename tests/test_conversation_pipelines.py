@@ -1,13 +1,17 @@
 import unittest
 
-from app.graph import _assemble_prompts, get_rag_graph, study_planner_graph, wellness_graph
+from app.graph import PIPELINES, _assemble_prompts, get_rag_graph, study_planner_graph, wellness_graph
 
 
 class ConversationPipelineTests(unittest.TestCase):
-    def test_pipeline_graphs_and_system_prompts_are_distinct(self):
-        self.assertIsNot(wellness_graph, study_planner_graph)
+    def test_pipeline_registry_uses_shared_graph_and_distinct_specs(self):
+        self.assertIs(wellness_graph, study_planner_graph)
         self.assertIs(get_rag_graph("WELLNESS"), wellness_graph)
-        self.assertIs(get_rag_graph("STUDY_PLANNER"), study_planner_graph)
+        self.assertIs(get_rag_graph("STUDY_PLANNER"), wellness_graph)
+        self.assertNotEqual(
+            PIPELINES["wellness_chat"].preferred_category,
+            PIPELINES["study_coach_chat"].preferred_category,
+        )
 
         base_state = {
             "question": "Help me prepare",

@@ -10,7 +10,7 @@ os.environ.setdefault("GROQ_API_KEY", "test-groq-key-not-used")
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage
-from langchain_qdrant import QdrantVectorStore
+from langchain_qdrant import QdrantVectorStore, RetrievalMode
 from qdrant_client import QdrantClient, models
 
 from app.graph import rag_graph, retrieve_node
@@ -25,6 +25,14 @@ class FixedEmbeddings(Embeddings):
         return [1.0, 0.0]
 
 
+class FixedSparseEmbeddings:
+    def embed_documents(self, texts):
+        return [models.SparseVector(indices=[1], values=[1.0]) for _ in texts]
+
+    def embed_query(self, text):
+        return models.SparseVector(indices=[1], values=[1.0])
+
+
 class FakeLLM:
     async def ainvoke(self, messages):
         return AIMessage(content="Grounded answer.", response_metadata={"token_usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}})
@@ -34,10 +42,23 @@ class QdrantIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.collection = f"mindbridge_test_{uuid4().hex[:12]}"
         self.client = QdrantClient(":memory:")
-        self.client.create_collection(collection_name=self.collection, vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))
+        self.client.create_collection(
+            collection_name=self.collection,
+            vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+            sparse_vectors_config={
+                "langchain-sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)
+            },
+        )
         for field in ("tenantType", "tenantId", "knowledgeScope", "visibility", "documentId"):
             self.client.create_payload_index(collection_name=self.collection, field_name=f"metadata.{field}", field_schema=models.PayloadSchemaType.KEYWORD)
-        self.store = QdrantVectorStore(client=self.client, collection_name=self.collection, embedding=FixedEmbeddings(), distance="Cosine")
+        self.store = QdrantVectorStore(
+            client=self.client,
+            collection_name=self.collection,
+            embedding=FixedEmbeddings(),
+            distance="Cosine",
+            retrieval_mode=RetrievalMode.HYBRID,
+            sparse_embedding=FixedSparseEmbeddings(),
+        )
         with patch("app.rag_store.get_vector_store", return_value=self.store), patch("app.rag_store.get_qdrant_client", return_value=self.client), patch("app.rag_store.settings.qdrant_collection", self.collection):
             await self._ingest("education-id", "global educational knowledge about photosynthesis", "global", "mindbridge", "EDUCATIONAL")
             await self._ingest("wellness-id", "global wellness knowledge about stress", "global", "mindbridge", "WELLNESS")
@@ -62,9 +83,9 @@ class QdrantIsolationTests(unittest.IsolatedAsyncioTestCase):
             resource_category=resource_category,
         )
 
-    def _retrieve(self, user_id, conversation_type="WELLNESS"):
+    async def _retrieve(self, user_id, conversation_type="WELLNESS"):
         with patch("app.graph.get_vector_store", return_value=self.store):
-            return retrieve_node({
+            return await retrieve_node({
                 "user_id": user_id,
                 "conversation_type": conversation_type,
                 "question": "photosynthesis",
@@ -72,8 +93,8 @@ class QdrantIsolationTests(unittest.IsolatedAsyncioTestCase):
             })
 
     async def test_users_get_global_and_only_their_private_content_and_metadata(self):
-        result_a = self._retrieve("user-a")
-        result_b = self._retrieve("user-b")
+        result_a = await self._retrieve("user-a")
+        result_b = await self._retrieve("user-b")
         text_a = "\n".join(chunk["text"] for chunk in result_a["chunks"])
         text_b = "\n".join(chunk["text"] for chunk in result_b["chunks"])
         self.assertIn("global educational knowledge", text_a)
@@ -88,8 +109,8 @@ class QdrantIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_replacement_is_scoped_to_one_tenant(self):
         with patch("app.rag_store.get_vector_store", return_value=self.store), patch("app.rag_store.get_qdrant_client", return_value=self.client), patch("app.rag_store.settings.qdrant_collection", self.collection):
             await self._ingest("same-doc", "User A replacement note", "user", "user-a")
-        result_a = self._retrieve("user-a")
-        result_b = self._retrieve("user-b")
+        result_a = await self._retrieve("user-a")
+        result_b = await self._retrieve("user-b")
         text_a = "\n".join(chunk["text"] for chunk in result_a["chunks"])
         text_b = "\n".join(chunk["text"] for chunk in result_b["chunks"])
         self.assertIn("User A replacement", text_a)
@@ -97,8 +118,8 @@ class QdrantIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("User B private", text_b)
 
     async def test_pipeline_prioritizes_its_approved_resource_category(self):
-        wellness = self._retrieve("user-a", "WELLNESS")
-        study = self._retrieve("user-a", "STUDY_PLANNER")
+        wellness = await self._retrieve("user-a", "WELLNESS")
+        study = await self._retrieve("user-a", "STUDY_PLANNER")
         self.assertEqual(wellness["citations"][0]["documentId"], "wellness-id")
         self.assertEqual(study["citations"][0]["documentId"], "education-id")
 

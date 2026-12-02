@@ -1,20 +1,26 @@
 import base64
 import hashlib
+import hashlib
 import ipaddress
 import io
 import os
 import socket
 import tempfile
+import time
+import unicodedata
+from collections import OrderedDict
+from datetime import UTC, datetime
+from threading import RLock
 from pathlib import Path
 from urllib.parse import urlparse
 from functools import lru_cache
-from uuid import uuid5, NAMESPACE_URL
+from uuid import uuid4, uuid5, NAMESPACE_URL
 
 import docx2txt
 import httpx
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_qdrant import QdrantVectorStore
+from langchain_qdrant import FastEmbedSparse, QdrantVectorStore, RetrievalMode
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from fastembed import TextEmbedding
 from pypdf import PdfReader
@@ -23,16 +29,57 @@ from qdrant_client import QdrantClient, models
 from app.config import settings
 
 
+class QueryEmbeddingCache:
+    def __init__(self, max_size: int, ttl_s: float, clock=time.monotonic) -> None:
+        self._max_size = max(0, max_size)
+        self._ttl_s = max(0.0, ttl_s)
+        self._clock = clock
+        self._entries: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+        self._lock = RLock()
+
+    def get_or_compute(self, query: str, compute) -> list[float]:
+        normalized = " ".join(unicodedata.normalize("NFKC", query).casefold().split())
+        key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        now = self._clock()
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                expires_at, vector = cached
+                if expires_at > now:
+                    self._entries.move_to_end(key)
+                    return vector
+                del self._entries[key]
+
+        vector = compute()
+        if self._max_size and self._ttl_s:
+            with self._lock:
+                self._entries[key] = (self._clock() + self._ttl_s, vector)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_size:
+                    self._entries.popitem(last=False)
+        return vector
+
+
+_query_embedding_cache = QueryEmbeddingCache(
+    settings.embed_cache_size, settings.embed_cache_ttl_s
+)
+
+
 @lru_cache(maxsize=1)
 def get_embeddings() -> Embeddings:
     model = TextEmbedding(model_name=settings.embedding_model, threads=1)
+    sparse_model = FastEmbedSparse(model_name=settings.sparse_model)
 
     class FastEmbedAdapter(Embeddings):
+        sparse_embedding = sparse_model
+
         def embed_documents(self, texts: list[str]) -> list[list[float]]:
             return [vector.tolist() for vector in model.passage_embed(texts)]
 
         def embed_query(self, text: str) -> list[float]:
-            return next(model.query_embed(text)).tolist()
+            return _query_embedding_cache.get_or_compute(
+                text, lambda: next(model.query_embed(text)).tolist()
+            )
 
     return FastEmbedAdapter()
 
@@ -50,6 +97,11 @@ def get_qdrant_client() -> QdrantClient:
                     size=len(get_embeddings().embed_query("MindBridge collection dimension")),
                     distance=models.Distance.COSINE,
                 ),
+                sparse_vectors_config={
+                    "langchain-sparse": models.SparseVectorParams(
+                        modifier=models.Modifier.IDF
+                    )
+                },
             )
     except Exception:
         if not client.collection_exists(settings.qdrant_collection):
@@ -70,6 +122,49 @@ def get_vector_store() -> QdrantVectorStore:
         collection_name=settings.qdrant_collection,
         embedding=get_embeddings(),
         distance="Cosine",
+        retrieval_mode=RetrievalMode.HYBRID,
+        sparse_embedding=get_embeddings().sparse_embedding,
+    )
+
+
+def record_knowledge_gap(question: str, pipeline: str) -> dict[str, str]:
+    normalized = " ".join(unicodedata.normalize("NFKC", question).casefold().split())
+    gap = {
+        "question_hash": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+        "pipeline": pipeline,
+        "ts": datetime.now(UTC).isoformat(),
+    }
+    client = get_qdrant_client()
+    collection = settings.knowledge_gaps_collection
+    if not client.collection_exists(collection):
+        try:
+            client.create_collection(collection_name=collection, vectors_config={})
+        except Exception:
+            if not client.collection_exists(collection):
+                raise
+    client.upsert(
+        collection_name=collection,
+        points=[models.PointStruct(id=str(uuid4()), vector={}, payload=gap)],
+        wait=True,
+    )
+    return gap
+
+
+def list_knowledge_gaps(limit: int) -> list[dict]:
+    client = get_qdrant_client()
+    collection = settings.knowledge_gaps_collection
+    if not client.collection_exists(collection):
+        return []
+    points, _ = client.scroll(
+        collection_name=collection,
+        limit=limit,
+        with_payload=True,
+        with_vectors=False,
+    )
+    return sorted(
+        (point.payload or {} for point in points),
+        key=lambda item: item.get("ts", ""),
+        reverse=True,
     )
 
 

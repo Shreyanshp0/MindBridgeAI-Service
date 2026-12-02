@@ -1,15 +1,15 @@
 import os
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("SERVICE_API_KEY", "test-service-secret-value-32-characters")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key-not-used")
 
 import httpx
 
-from app.main import app
-from app.graph import rag_graph, study_planner_graph
 from app.config import settings
+from app.graph import rag_graph, study_planner_graph
+from app.main import app
 
 
 SERVICE_KEY = os.environ["SERVICE_API_KEY"]
@@ -46,6 +46,30 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    async def test_readiness_checks_livekit_llm_and_qdrant(self):
+        client = Mock()
+        with patch("app.main.get_qdrant_client", return_value=client), \
+             patch.object(settings, "livekit_url", ""), \
+             patch.object(settings, "livekit_api_key", ""), \
+             patch.object(settings, "livekit_api_secret", ""):
+            response = await self.client.get("/health/ready")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["checks"], {
+            "qdrant": True,
+            "llm": True,
+            "livekit": False,
+        })
+
+    async def test_knowledge_gaps_admin_endpoint_is_service_key_protected(self):
+        self.assertEqual((await self.client.get("/admin/knowledge-gaps")).status_code, 401)
+        with patch("app.main.list_knowledge_gaps", return_value=[]):
+            response = await self.client.get(
+                "/admin/knowledge-gaps",
+                headers={"X-Service-Api-Key": SERVICE_KEY},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"items": []})
 
     async def test_startup_rejects_missing_service_or_provider_credentials(self):
         with patch.object(settings, "service_api_key", "short"):
@@ -107,7 +131,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             "citations": [{"documentId": "doc-1", "title": "Learning", "page": 2, "snippet": "Study technique"}],
             "passing_count": 1,
         }
-        with patch("app.main.retrieve_node", return_value=expected) as retrieve, \
+        with patch("app.main.retrieve_node", new=AsyncMock(return_value=expected)) as retrieve, \
              patch.object(rag_graph, "ainvoke", new=AsyncMock()) as invoke:
             response = await self.client.post(
                 "/retrieve",
@@ -123,7 +147,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["sources"], expected["citations"])
         self.assertEqual(response.json()["conversationType"], "STUDY_PLANNER")
-        self.assertEqual(retrieve.call_args.args[0]["conversation_type"], "STUDY_PLANNER")
+        self.assertEqual(retrieve.await_args.args[0]["conversation_type"], "STUDY_PLANNER")
         invoke.assert_not_awaited()
 
     async def test_retrieval_only_endpoint_rejects_invalid_type(self):
