@@ -8,14 +8,16 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 from functools import lru_cache
+from uuid import uuid5, NAMESPACE_URL
 
 import docx2txt
 import httpx
-from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_qdrant import QdrantVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
+from qdrant_client import QdrantClient, models
 
 from app.config import settings
 
@@ -29,13 +31,38 @@ def get_embeddings() -> HuggingFaceEmbeddings:
 
 
 @lru_cache(maxsize=1)
-def get_vector_store() -> Chroma:
-    Path(settings.chroma_dir).mkdir(parents=True, exist_ok=True)
-    return Chroma(
-        collection_name="mindbridge_knowledge",
-        embedding_function=get_embeddings(),
-        persist_directory=settings.chroma_dir,
-        collection_metadata={"hnsw:space": "cosine"},
+def get_qdrant_client() -> QdrantClient:
+    if not settings.qdrant_url or not settings.qdrant_api_key:
+        raise RuntimeError("QDRANT_URL and QDRANT_API_KEY must be configured")
+    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=10)
+    try:
+        if not client.collection_exists(settings.qdrant_collection):
+            client.create_collection(
+                collection_name=settings.qdrant_collection,
+                vectors_config=models.VectorParams(
+                    size=len(get_embeddings().embed_query("MindBridge collection dimension")),
+                    distance=models.Distance.COSINE,
+                ),
+            )
+    except Exception:
+        if not client.collection_exists(settings.qdrant_collection):
+            raise
+    for field in ("tenantType", "tenantId", "knowledgeScope", "visibility", "documentId"):
+        client.create_payload_index(
+            collection_name=settings.qdrant_collection,
+            field_name=f"metadata.{field}",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+    return client
+
+
+@lru_cache(maxsize=1)
+def get_vector_store() -> QdrantVectorStore:
+    return QdrantVectorStore(
+        client=get_qdrant_client(),
+        collection_name=settings.qdrant_collection,
+        embedding=get_embeddings(),
+        distance="Cosine",
     )
 
 
@@ -117,6 +144,8 @@ async def ingest_document(
     expected_mime = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".txt": "text/plain"}
     if ext not in expected_mime or mime_type.strip().lower() not in (expected_mime[ext], "application/octet-stream"):
         raise ValueError("File extension and MIME type must match a supported document")
+    if tenant_type not in {"global", "user"} or (tenant_type == "user" and not tenant_id):
+        raise ValueError("Invalid document tenant")
     if tenant_type == "global" and tenant_id != "mindbridge":
         raise ValueError("Invalid global tenant")
     raw_bytes = await _fetch_bytes(storage_url, content_base64)
@@ -133,7 +162,7 @@ async def ingest_document(
         for chunk in splitter.split_text(page_text):
             if not chunk.strip():
                 continue
-            vec_id = hashlib.sha1(f"{tenant_type}:{tenant_id}:{document_id}:{chunk_idx}".encode()).hexdigest()
+            vec_id = str(uuid5(NAMESPACE_URL, f"mindbridge:{tenant_type}:{tenant_id}:{document_id}:{chunk_idx}"))
             meta = {
                 "tenantType": tenant_type,
                 "tenantId": str(tenant_id),
@@ -156,12 +185,34 @@ async def ingest_document(
         raise ValueError("No non-empty chunks produced from document")
 
     store = get_vector_store()
-    existing = store.get(where={"$and": [{"documentId": str(document_id)}, {"tenantType": tenant_type}, {"tenantId": str(tenant_id)}]}, include=["metadatas"]).get("ids", [])
+    existing = []
+    offset = None
+    duplicate_filter = models.Filter(must=[
+        models.FieldCondition(key="metadata.documentId", match=models.MatchValue(value=str(document_id))),
+        models.FieldCondition(key="metadata.tenantType", match=models.MatchValue(value=tenant_type)),
+        models.FieldCondition(key="metadata.tenantId", match=models.MatchValue(value=str(tenant_id))),
+    ])
+    while True:
+        points, offset = get_qdrant_client().scroll(
+            collection_name=settings.qdrant_collection,
+            scroll_filter=duplicate_filter,
+            limit=1000,
+            offset=offset,
+            with_payload=False,
+            with_vectors=False,
+        )
+        existing.extend(point.id for point in points)
+        if offset is None:
+            break
     store.add_documents(documents=docs, ids=ids)
     new_ids = set(ids)
-    stale_ids = [vec_id for vec_id in existing if vec_id not in new_ids]
+    stale_ids = [str(vec_id) for vec_id in existing if str(vec_id) not in new_ids]
     if stale_ids:
-        store.delete(ids=stale_ids)
+        get_qdrant_client().delete(
+            collection_name=settings.qdrant_collection,
+            points_selector=models.PointIdsList(points=stale_ids),
+            wait=True,
+        )
 
     return {
         "documentId": str(document_id),

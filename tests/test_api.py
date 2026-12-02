@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("SERVICE_API_KEY", "test-service-secret-value-32-characters")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key-not-used")
-os.environ.setdefault("CHROMA_DIR", "/tmp/mindbridge-fastapi-tests/chroma")
 
 import httpx
 
@@ -31,6 +30,8 @@ class RateLimitError(Exception):
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.vector_store_patcher = patch("app.main.get_vector_store")
+        self.vector_store_patcher.start()
         self.lifespan = app.router.lifespan_context(app)
         await self.lifespan.__aenter__()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
@@ -38,6 +39,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
         await self.lifespan.__aexit__(None, None, None)
+        self.vector_store_patcher.stop()
 
     async def test_health_is_public_and_minimal(self):
         response = await self.client.get("/health")
@@ -88,7 +90,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_rate_limit_timeout_and_storage_failure_are_safe(self):
         cases = [(RateLimitError("private provider detail"), 503, "AI service is busy."),
                  (TimeoutError("private timeout detail"), 504, "AI service timed out."),
-                 (RuntimeError("private Chroma path"), 502, "AI service could not complete the request")]
+                 (RuntimeError("private Qdrant connection"), 502, "AI service could not complete the request")]
         for error, status, expected in cases:
             with self.subTest(status=status), patch.object(rag_graph, "ainvoke", new=AsyncMock(side_effect=error)):
                 response = await self.client.post("/ask", json=ASK_BODY, headers={"X-Service-Api-Key": SERVICE_KEY})

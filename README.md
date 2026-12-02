@@ -1,9 +1,9 @@
 # MindBridge AI Service
 
-Internal **FastAPI + LangChain + LangGraph** RAG service. Node owns authentication, MongoDB, conversations, and personal context. Python owns scoped Chroma retrieval and Groq generation.
+Internal **FastAPI + LangChain + LangGraph** RAG service. Node owns authentication, MongoDB, conversations, and personal context. Python owns scoped Qdrant retrieval and Groq generation.
 
 ```text
-Android → Node/Express (JWT, MongoDB) → FastAPI (service key) → LangGraph → scoped Chroma + Groq
+Android → Node/Express (JWT, MongoDB) → FastAPI (service key) → LangGraph → scoped Qdrant + Groq
 ```
 
 ## Endpoints and access
@@ -20,15 +20,15 @@ Example internal request:
 
 The response contains `requestId`, `answer`, `sources` (empty when nothing suitable was retrieved), `confidence: {"level":"LOW|MEDIUM|HIGH"}`, `model`, `provider`, `promptVersion`, and `usage: {"inputTokens":0,"outputTokens":0,"totalTokens":0}`. Confidence is qualitative, not a calibrated probability.
 
-Retrieval applies a Chroma `$or` filter for public `global/mindbridge` approved resources and private documents whose tenant ID matches the Node-supplied user ID. Conversation embeddings are not ingested. Chroma uses one persistent local writer; do not run multiple service instances against the same disk.
+Retrieval uses a Qdrant filter for public `global/mindbridge` approved resources and private documents whose tenant ID matches the Node-supplied user ID, then checks the metadata again before using results. Conversation embeddings are not ingested.
 
 Ingestion accepts PDF, DOCX, or TXT with matching MIME and extension, up to 10 MB, and either validated base64 or an HTTPS URL whose hostname is in `ALLOWED_STORAGE_HOSTS`. Keep that allowlist limited to trusted storage hosts. For private user ingestion, Node supplies `X-Authenticated-User-Id`; the request body does not accept a tenant ID. Global ingestion is assigned the fixed `mindbridge` tenant. Duplicate ingestion replaces vectors only for the same document and tenant.
 
 ## Configuration
 
-Set `GROQ_API_KEY`, `SERVICE_API_KEY`, `GROQ_MODEL`, `EMBEDDING_MODEL`, `CHROMA_DIR`, `AI_TEMPERATURE`, `AI_MAX_TOKENS`, `AI_SIMILARITY_THRESHOLD`, `AI_CANDIDATE_LIMIT`, `AI_CONTEXT_CHUNK_LIMIT`, `PROMPT_VERSION`, and `PORT`. Configure `ALLOWED_STORAGE_HOSTS` only if URL ingestion is needed. The app refuses startup if the provider key or service secret is missing.
+Set `GROQ_API_KEY`, `SERVICE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and optionally `QDRANT_COLLECTION` plus the model and generation settings shown in `.env.example`. Configure `ALLOWED_STORAGE_HOSTS` only if URL ingestion is needed. The app refuses startup if the provider key, service secret, or Qdrant connection is missing or invalid. The Qdrant API key must be able to create a collection and payload indexes on first startup.
 
-On Render, attach one persistent disk mounted at `/var/data`, set `CHROMA_DIR=/var/data/chroma`, and use the private service URL from Node. Never put the service key or Groq key in Android configuration.
+On Render, set `QDRANT_URL` to the cluster endpoint and `QDRANT_API_KEY` to its database API key; no local vector-store disk is needed. Keep both the Qdrant key and service/Groq keys in Render secrets, and use the private service URL from Node. Never put these credentials in Android configuration. Existing Chroma vectors are not copied automatically; re-ingest approved and private documents into Qdrant before switching traffic.
 
 ## Local development
 
@@ -36,12 +36,12 @@ On Render, attach one persistent disk mounted at `/var/data`, set `CHROMA_DIR=/v
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-# Set GROQ_API_KEY and a random SERVICE_API_KEY in .env
+# Set GROQ_API_KEY, SERVICE_API_KEY, QDRANT_URL, and QDRANT_API_KEY in .env
 .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Docker binds to `0.0.0.0` and uses the assigned `PORT` (default 8000). Keep Chroma on a persistent volume in deployments.
+Docker binds to `0.0.0.0` and uses the assigned `PORT` (default 8000). Qdrant is remote; no vector database volume is needed by this service.
 
 ## Tests
 
-With the service dependencies installed, run `.venv/bin/python -m unittest discover -s tests` from this directory. Scope tests use no paid model calls.
+With the service dependencies installed, run `.venv/bin/python -m unittest discover -s tests` from this directory. Tenant isolation tests use actual in-memory Qdrant collections; Groq calls are mocked.

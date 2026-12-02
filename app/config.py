@@ -8,7 +8,9 @@ class Settings(BaseSettings):
     service_api_key: str = ""
     groq_model: str = "llama-3.1-8b-instant"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
-    chroma_dir: str = "/var/data/chroma"
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "mindbridge_knowledge"
     ai_temperature: float = 0.2
     ai_max_tokens: int = 1024
     ai_top_p: float = 1.0

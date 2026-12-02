@@ -1,14 +1,21 @@
-def retrieval_filter(user_id: str) -> dict:
-    return {"$or": [
-        {"$and": [
-            {"tenantType": "global"}, {"tenantId": "mindbridge"},
-            {"knowledgeScope": "global"}, {"visibility": "public"},
-        ]},
-        {"$and": [
-            {"tenantType": "user"}, {"tenantId": str(user_id)},
-            {"knowledgeScope": "private"}, {"visibility": "private"},
-        ]},
-    ]}
+from qdrant_client import models
+
+
+def retrieval_filter(user_id: str) -> models.Filter:
+    return models.Filter(should=[
+        models.Filter(must=[
+            models.FieldCondition(key="metadata.tenantType", match=models.MatchValue(value="global")),
+            models.FieldCondition(key="metadata.tenantId", match=models.MatchValue(value="mindbridge")),
+            models.FieldCondition(key="metadata.knowledgeScope", match=models.MatchValue(value="global")),
+            models.FieldCondition(key="metadata.visibility", match=models.MatchValue(value="public")),
+        ]),
+        models.Filter(must=[
+            models.FieldCondition(key="metadata.tenantType", match=models.MatchValue(value="user")),
+            models.FieldCondition(key="metadata.tenantId", match=models.MatchValue(value=str(user_id))),
+            models.FieldCondition(key="metadata.knowledgeScope", match=models.MatchValue(value="private")),
+            models.FieldCondition(key="metadata.visibility", match=models.MatchValue(value="private")),
+        ]),
+    ])
 
 
 def can_read(metadata: dict, user_id: str) -> bool:

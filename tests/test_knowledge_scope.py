@@ -12,11 +12,15 @@ class KnowledgeScopeTests(unittest.TestCase):
         self.assertFalse(can_read({"tenantType": "user", "tenantId": "user-2", "knowledgeScope": "private", "sourceType": "document", "visibility": "private"}, "user-1"))
         self.assertFalse(can_read({"tenantType": "global", "tenantId": "user-1", "knowledgeScope": "private", "sourceType": "document", "visibility": "private"}, "user-1"))
 
-    def test_chroma_filter_contains_only_global_and_requested_user(self):
-        self.assertEqual(retrieval_filter("user-1"), {"$or": [
-            {"$and": [{"tenantType": "global"}, {"tenantId": "mindbridge"}, {"knowledgeScope": "global"}, {"visibility": "public"}]},
-            {"$and": [{"tenantType": "user"}, {"tenantId": "user-1"}, {"knowledgeScope": "private"}, {"visibility": "private"}]},
-        ]})
+    def test_qdrant_filter_contains_only_global_and_requested_user(self):
+        scope_filter = retrieval_filter("user-1")
+        values = {(condition.key, condition.match.value) for branch in scope_filter.should for condition in branch.must}
+        self.assertEqual(values, {
+            ("metadata.tenantType", "global"), ("metadata.tenantId", "mindbridge"),
+            ("metadata.knowledgeScope", "global"), ("metadata.visibility", "public"),
+            ("metadata.tenantType", "user"), ("metadata.tenantId", "user-1"),
+            ("metadata.knowledgeScope", "private"), ("metadata.visibility", "private"),
+        })
 
 
 if __name__ == "__main__":

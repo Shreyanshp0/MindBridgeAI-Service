@@ -10,7 +10,8 @@ sentence-transformers>=3.0.0
 # Use the CPU wheel on Render; the default PyPI build pulls CUDA libraries.
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.15.0+cpu
-langchain-chroma>=0.1.4
+langchain-qdrant>=0.2.0
+qdrant-client>=1.9.0
 langchain-text-splitters>=0.3.0
 langgraph>=0.2.0
 pypdf>=5.0.0

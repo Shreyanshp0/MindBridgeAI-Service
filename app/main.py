@@ -2,7 +2,6 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -13,7 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.graph import compute_confidence, rag_graph, stream_rag_ask
-from app.rag_store import ingest_document
+from app.rag_store import get_vector_store, ingest_document
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("mindbridge.rag")
@@ -27,7 +26,7 @@ def log_failure(event: str, request_id: str, exc: Exception, **fields):
 async def lifespan(_app: FastAPI):
     if len(settings.service_api_key) < 32 or settings.service_api_key.startswith("replace-") or not settings.groq_api_key or settings.groq_api_key.startswith("replace-"):
         raise RuntimeError("SERVICE_API_KEY (at least 32 characters) and GROQ_API_KEY must be configured")
-    Path(settings.chroma_dir).mkdir(parents=True, exist_ok=True)
+    get_vector_store()
     yield
 
 
