@@ -13,9 +13,10 @@ from uuid import uuid5, NAMESPACE_URL
 import docx2txt
 import httpx
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.embeddings import Embeddings
 from langchain_qdrant import QdrantVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from fastembed import TextEmbedding
 from pypdf import PdfReader
 from qdrant_client import QdrantClient, models
 
@@ -23,11 +24,17 @@ from app.config import settings
 
 
 @lru_cache(maxsize=1)
-def get_embeddings() -> HuggingFaceEmbeddings:
-    return HuggingFaceEmbeddings(
-        model_name=settings.embedding_model,
-        encode_kwargs={"normalize_embeddings": True},
-    )
+def get_embeddings() -> Embeddings:
+    model = TextEmbedding(model_name=settings.embedding_model, threads=1)
+
+    class FastEmbedAdapter(Embeddings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [vector.tolist() for vector in model.passage_embed(texts)]
+
+        def embed_query(self, text: str) -> list[float]:
+            return next(model.query_embed(text)).tolist()
+
+    return FastEmbedAdapter()
 
 
 @lru_cache(maxsize=1)
