@@ -15,6 +15,7 @@ class ConversationPipelineTests(unittest.TestCase):
             "personal_context": {
                 "moodSummary": "recent stress",
                 "studySummary": "two tasks missed",
+                "assessmentSummary": '{"learningPreferences":{"wellbeing":{"preferredSupport":["listen"]}}}',
             },
         }
         wellness_prompt, wellness_context = _assemble_prompts(
@@ -26,6 +27,9 @@ class ConversationPipelineTests(unittest.TestCase):
 
         self.assertIn("wellbeing companion", wellness_prompt)
         self.assertIn("academic coach", study_prompt)
+        self.assertIn("preferredSupport", wellness_context)
+        self.assertIn('"listen"', wellness_context)
+        self.assertIn("preferredSupport", study_context)
         self.assertLess(wellness_context.index("moodSummary"), wellness_context.index("studySummary"))
         self.assertLess(study_context.index("studySummary"), study_context.index("moodSummary"))
 
