@@ -26,7 +26,7 @@ Ingestion accepts PDF, DOCX, or TXT with matching MIME and extension, up to 10 M
 
 ## Configuration
 
-Set `GROQ_API_KEY`, `SERVICE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and optionally `QDRANT_COLLECTION` plus the model and generation settings shown in `.env.example`. Embeddings use FastEmbed on CPU rather than PyTorch to fit small Render instances. Configure `ALLOWED_STORAGE_HOSTS` only if URL ingestion is needed. The app refuses startup if the provider key, service secret, or Qdrant connection is missing or invalid. The Qdrant API key must be able to create a collection and payload indexes on first startup.
+Set `GROQ_API_KEY`, `SERVICE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and optionally `QDRANT_COLLECTION` plus the model and generation settings shown in `.env.example`. The default Groq model is `openai/gpt-oss-20b`; retired Llama model IDs are mapped to Groq's recommended replacements. Embeddings use FastEmbed on CPU rather than PyTorch to fit small Render instances. Configure `ALLOWED_STORAGE_HOSTS` only if URL ingestion is needed. The app refuses startup if the provider key, service secret, or Qdrant connection is missing or invalid. The Qdrant API key must be able to create a collection and payload indexes on first startup.
 
 On Render, set `QDRANT_URL` to the cluster endpoint and `QDRANT_API_KEY` to its database API key; no local vector-store disk is needed. Keep both the Qdrant key and service/Groq keys in Render secrets, and use the private service URL from Node. Never put these credentials in Android configuration. Existing Chroma vectors are not copied automatically; re-ingest approved and private documents into Qdrant before switching traffic.
 

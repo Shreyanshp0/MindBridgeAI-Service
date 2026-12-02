@@ -1,4 +1,11 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+RETIRED_GROQ_MODELS = {
+    "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+}
 
 
 class Settings(BaseSettings):
@@ -6,7 +13,7 @@ class Settings(BaseSettings):
 
     groq_api_key: str = ""
     service_api_key: str = ""
-    groq_model: str = "llama-3.1-8b-instant"
+    groq_model: str = "openai/gpt-oss-20b"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     qdrant_url: str = ""
     qdrant_api_key: str = ""
@@ -21,6 +28,11 @@ class Settings(BaseSettings):
     port: int = 8000
     allowed_storage_hosts: str = ""
 
+    @field_validator("groq_model", mode="before")
+    @classmethod
+    def replace_retired_groq_model(cls, value: str) -> str:
+        return RETIRED_GROQ_MODELS.get(value, value)
+
 
 settings = Settings()
 
@@ -33,6 +45,8 @@ Directives:
 5. For urgent danger, encourage contacting local emergency services and a trusted person."""
 
 MODEL_LIMITS = {
+    "openai/gpt-oss-20b": {"context_window": 131072, "reserve_output": 2048, "max_prompt_tokens": 129024},
+    "openai/gpt-oss-120b": {"context_window": 131072, "reserve_output": 2048, "max_prompt_tokens": 129024},
     "llama-3.1-8b-instant": {"context_window": 8192, "reserve_output": 1024, "max_prompt_tokens": 7168},
     "llama-3.3-70b-versatile": {"context_window": 32768, "reserve_output": 2048, "max_prompt_tokens": 30720},
     "llama3-8b-8192": {"context_window": 8192, "reserve_output": 1024, "max_prompt_tokens": 7168},
