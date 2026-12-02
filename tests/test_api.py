@@ -8,7 +8,7 @@ os.environ.setdefault("GROQ_API_KEY", "test-groq-key-not-used")
 import httpx
 
 from app.main import app
-from app.graph import rag_graph
+from app.graph import rag_graph, study_planner_graph
 from app.config import settings
 
 
@@ -17,6 +17,7 @@ ASK_BODY = {
     "requestId": "req-test-1",
     "userId": "user-a",
     "conversationId": "conversation-a",
+    "conversationType": "WELLNESS",
     "message": "Explain photosynthesis",
     "recentMessages": [],
     "context": {},
@@ -70,15 +71,73 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["x-request-id"], "req-test-1")
         self.assertEqual(response.json()["requestId"], "req-test-1")
+        self.assertEqual(response.json()["conversationType"], "WELLNESS")
         self.assertEqual(response.json()["sources"], [])
         self.assertEqual(response.json()["confidence"], {"level": "LOW"})
         self.assertEqual(response.json()["usage"]["inputTokens"], 20)
+
+    async def test_study_planner_type_selects_its_own_graph(self):
+        payload = {"answer": "Plan answer.", "citations": [], "passing_count": 0, "usage": {}}
+        with patch.object(study_planner_graph, "ainvoke", new=AsyncMock(return_value=payload)) as invoke:
+            response = await self.client.post(
+                "/ask",
+                json={**ASK_BODY, "conversationType": "STUDY_PLANNER"},
+                headers={"X-Service-Api-Key": SERVICE_KEY},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(invoke.await_args.args[0]["conversation_type"], "STUDY_PLANNER")
 
     async def test_invalid_request_is_rejected_before_generation(self):
         with patch.object(rag_graph, "ainvoke", new=AsyncMock()) as invoke:
             response = await self.client.post("/ask", json={**ASK_BODY, "message": "  "}, headers={"X-Service-Api-Key": SERVICE_KEY})
         self.assertEqual(response.status_code, 422)
         invoke.assert_not_awaited()
+
+    async def test_conversation_type_is_required_and_validated(self):
+        for body in ({key: value for key, value in ASK_BODY.items() if key != "conversationType"},
+                     {**ASK_BODY, "conversationType": "OTHER"}):
+            with self.subTest(body=body), patch.object(rag_graph, "ainvoke", new=AsyncMock()) as invoke:
+                response = await self.client.post("/ask", json=body, headers={"X-Service-Api-Key": SERVICE_KEY})
+            self.assertEqual(response.status_code, 422)
+            invoke.assert_not_awaited()
+
+    async def test_retrieval_only_endpoint_returns_sources_without_generation(self):
+        expected = {
+            "chunks": [{"text": "Study technique", "metadata": {}}],
+            "citations": [{"documentId": "doc-1", "title": "Learning", "page": 2, "snippet": "Study technique"}],
+            "passing_count": 1,
+        }
+        with patch("app.main.retrieve_node", return_value=expected) as retrieve, \
+             patch.object(rag_graph, "ainvoke", new=AsyncMock()) as invoke:
+            response = await self.client.post(
+                "/retrieve",
+                json={
+                    "requestId": "plan-req-1",
+                    "userId": "user-a",
+                    "query": "Prepare for biology",
+                    "conversationType": "STUDY_PLANNER",
+                    "limit": 3,
+                },
+                headers={"X-Service-Api-Key": SERVICE_KEY},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["sources"], expected["citations"])
+        self.assertEqual(response.json()["conversationType"], "STUDY_PLANNER")
+        self.assertEqual(retrieve.call_args.args[0]["conversation_type"], "STUDY_PLANNER")
+        invoke.assert_not_awaited()
+
+    async def test_retrieval_only_endpoint_rejects_invalid_type(self):
+        response = await self.client.post(
+            "/retrieve",
+            json={
+                "requestId": "plan-req-1",
+                "userId": "user-a",
+                "query": "Prepare for biology",
+                "conversationType": "OTHER",
+            },
+            headers={"X-Service-Api-Key": SERVICE_KEY},
+        )
+        self.assertEqual(response.status_code, 422)
 
     async def test_recent_history_and_options_are_bounded(self):
         too_many = [{"role": "user", "content": "hello"}] * 21

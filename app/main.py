@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
-from app.graph import compute_confidence, rag_graph, stream_rag_ask
+from app.graph import compute_confidence, get_rag_graph, retrieve_node, stream_rag_ask
 from app.rag_store import get_vector_store, ingest_document
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -50,6 +50,7 @@ class AskRequest(BaseModel):
     requestId: str = Field(min_length=1, max_length=100)
     userId: str = Field(min_length=1, max_length=100)
     conversationId: str = Field(min_length=1, max_length=100)
+    conversationType: Literal["WELLNESS", "STUDY_PLANNER"]
     message: str = Field(min_length=1, max_length=10000)
     recentMessages: list[RecentMessage] = Field(default_factory=list, max_length=20)
     context: dict[str, str | None] = Field(default_factory=dict)
@@ -72,10 +73,28 @@ class AskRequest(BaseModel):
         return value
 
 
+class RetrieveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requestId: str = Field(min_length=1, max_length=100)
+    userId: str = Field(min_length=1, max_length=100)
+    query: str = Field(min_length=1, max_length=5000)
+    conversationType: Literal["WELLNESS", "STUDY_PLANNER"]
+    limit: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("query")
+    @classmethod
+    def nonblank_query(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("query must not be blank")
+        return value
+
+
 class IngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     documentId: str = Field(min_length=1, max_length=100)
     tenantType: Literal["global", "user"]
+    resourceCategory: Literal["WELLNESS", "EDUCATIONAL", "GENERAL"] = "GENERAL"
     filename: str = Field(min_length=1, max_length=255)
     mimeType: str = Field(min_length=1, max_length=100)
     storageUrl: str | None = Field(default=None, max_length=2048)
@@ -127,6 +146,7 @@ async def ingest(req: IngestRequest, request: Request, x_authenticated_user_id: 
             mime_type=req.mimeType,
             storage_url=req.storageUrl,
             content_base64=req.contentBase64,
+            resource_category=req.resourceCategory,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -142,6 +162,7 @@ async def ask(req: AskRequest):
     state = {
         "request_id": request_id,
         "user_id": req.userId,
+        "conversation_type": req.conversationType,
         "question": req.message.strip(),
         "recent_messages": history,
         "personal_context": req.context,
@@ -164,7 +185,7 @@ async def ask(req: AskRequest):
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
     try:
-        result = await rag_graph.ainvoke(state)
+        result = await get_rag_graph(req.conversationType).ainvoke(state)
     except Exception as exc:
         log_failure("generation_failed", request_id, exc)
         provider_status = getattr(exc, "status_code", None)
@@ -176,6 +197,7 @@ async def ask(req: AskRequest):
     citations = result.get("citations", [])
     return {
         "requestId": request_id,
+        "conversationType": req.conversationType,
         "answer": result.get("answer", ""),
         "sources": citations,
         "confidence": compute_confidence(citations, result.get("passing_count", 0)),
@@ -183,4 +205,24 @@ async def ask(req: AskRequest):
         "provider": "groq",
         "promptVersion": settings.prompt_version,
         "usage": result.get("usage", {}),
+    }
+
+
+@app.post("/retrieve", dependencies=[Depends(require_service_key)])
+async def retrieve(req: RetrieveRequest, request: Request):
+    try:
+        result = retrieve_node({
+            "user_id": req.userId,
+            "conversation_type": req.conversationType,
+            "question": req.query,
+            "candidate_limit": min(settings.ai_candidate_limit, req.limit * 2),
+            "context_chunk_limit": req.limit,
+        })
+    except Exception as exc:
+        log_failure("retrieval_failed", request.state.request_id, exc)
+        raise HTTPException(status_code=502, detail="Approved knowledge retrieval failed") from None
+    return {
+        "requestId": req.requestId,
+        "conversationType": req.conversationType,
+        "sources": result["citations"],
     }

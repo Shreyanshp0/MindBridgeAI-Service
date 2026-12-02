@@ -145,6 +145,7 @@ async def ingest_document(
     mime_type: str = "",
     storage_url: str | None = None,
     content_base64: str | None = None,
+    resource_category: str = "GENERAL",
 ) -> dict:
     filename = os.path.basename(filename).replace("\\", "_")
     ext = Path(filename).suffix.lower()
@@ -155,6 +156,8 @@ async def ingest_document(
         raise ValueError("Invalid document tenant")
     if tenant_type == "global" and tenant_id != "mindbridge":
         raise ValueError("Invalid global tenant")
+    if resource_category not in {"WELLNESS", "EDUCATIONAL", "GENERAL"}:
+        raise ValueError("Invalid resource category")
     raw_bytes = await _fetch_bytes(storage_url, content_base64)
     pages = _extract_pages(raw_bytes, filename, mime_type)
     if not pages:
@@ -178,6 +181,7 @@ async def ingest_document(
                 "documentId": str(document_id),
                 "sourceId": str(document_id),
                 "sourceType": "approved_resource" if tenant_type == "global" else "document",
+                "resourceCategory": resource_category if tenant_type == "global" else "GENERAL",
                 "filename": filename,
                 "mimeType": mime_type,
                 "chunkIndex": chunk_idx,

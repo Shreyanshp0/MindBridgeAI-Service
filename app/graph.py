@@ -6,7 +6,12 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 
-from app.config import GLOBAL_SYSTEM_PROMPT, get_model_limits, settings
+from app.config import (
+    STUDY_PLANNER_SYSTEM_PROMPT,
+    WELLNESS_SYSTEM_PROMPT,
+    get_model_limits,
+    settings,
+)
 from app.knowledge_scope import can_read, retrieval_filter
 from app.rag_store import get_vector_store
 
@@ -32,6 +37,7 @@ def is_prompt_too_large(err: Exception) -> bool:
 
 class RagState(TypedDict, total=False):
     user_id: str
+    conversation_type: str
     question: str
     personal_context: dict[str, str | None]
     recent_messages: list[dict[str, Any]]
@@ -80,6 +86,8 @@ def _format_context(chunks: list[dict[str, Any]]) -> str:
 
 def retrieve_node(state: RagState) -> RagState:
     store = get_vector_store()
+    conversation_type = state.get("conversation_type", "WELLNESS")
+    preferred_category = "EDUCATIONAL" if conversation_type == "STUDY_PLANNER" else "WELLNESS"
     threshold = state.get("similarity_threshold", settings.ai_similarity_threshold)
     k = state.get("candidate_limit", settings.ai_candidate_limit)
     chunk_limit = state.get("context_chunk_limit", settings.ai_context_chunk_limit)
@@ -89,6 +97,10 @@ def retrieve_node(state: RagState) -> RagState:
     )
 
     passing = [(doc, score) for doc, score in raw_results if score >= threshold and can_read(doc.metadata or {}, state["user_id"])]
+    passing.sort(key=lambda item: (
+        _retrieval_priority(item[0].metadata or {}, preferred_category),
+        -item[1],
+    ))
     selected = passing[:chunk_limit]
 
     chunks = []
@@ -117,26 +129,64 @@ def retrieve_node(state: RagState) -> RagState:
     }
 
 
+def _retrieval_priority(metadata: dict[str, Any], preferred_category: str) -> int:
+    if metadata.get("sourceType") == "approved_resource":
+        category = metadata.get("resourceCategory", "GENERAL")
+        return 0 if category == preferred_category else 2
+    if metadata.get("sourceType") == "document":
+        return 1
+    return 3
+
+
 def _assemble_prompts(state: RagState, chunks: list[dict[str, Any]], messages: list[dict[str, Any]], was_trimmed: bool):
-    sys_parts = [GLOBAL_SYSTEM_PROMPT]
-    system_prompt = "\n\n".join(sys_parts)
+    conversation_type = state.get("conversation_type", "WELLNESS")
+    system_prompt = (
+        STUDY_PLANNER_SYSTEM_PROMPT
+        if conversation_type == "STUDY_PLANNER"
+        else WELLNESS_SYSTEM_PROMPT
+    )
 
     was_summarized = len(state.get("recent_messages", [])) > len(messages)
     history_text = _format_history(messages, was_summarized)
     context_text = _format_context(chunks)
+    personal_context = state.get("personal_context") or {}
+    context_order = (
+        ("studySummary", "moodSummary", "assessmentSummary")
+        if conversation_type == "STUDY_PLANNER"
+        else ("moodSummary", "assessmentSummary", "studySummary")
+    )
+    personal_context_text = "\n".join(
+        f"{key}: {personal_context[key]}"
+        for key in context_order
+        if personal_context.get(key)
+    ) or "No authorized personal summaries were supplied."
 
-    user_parts = [
-        "Recent conversation:",
-        history_text,
-        "",
-        "Relevant context from approved resources and permitted private documents:",
-        context_text,
-        "",
-        "Relevant personal context supplied by the application (may be empty):",
-        str(state.get("personal_context") or {}),
-        "",
-        f"Question: {state['question']}",
-    ]
+    if conversation_type == "STUDY_PLANNER":
+        user_parts = [
+            "Relevant approved educational resources and permitted private learning documents:",
+            context_text,
+            "",
+            "Authorized study, assessment, and mood summaries supplied by the application:",
+            personal_context_text,
+            "",
+            "Recent conversation:",
+            history_text,
+            "",
+            f"Question: {state['question']}",
+        ]
+    else:
+        user_parts = [
+            "Recent conversation:",
+            history_text,
+            "",
+            "Relevant approved wellness resources and permitted private documents:",
+            context_text,
+            "",
+            "Authorized mood and personal summaries supplied by the application:",
+            personal_context_text,
+            "",
+            f"Question: {state['question']}",
+        ]
     if was_trimmed:
         user_parts.extend(["", "[Note: Response context was prioritized for relevance within context window limits]"])
 
@@ -216,22 +266,60 @@ def _route_after_generate(state: RagState) -> str:
     return "shrink_and_retry" if state.get("error") == "PROMPT_TOO_LARGE" else END
 
 
-def build_rag_graph():
+def retrieve_wellness_node(state: RagState) -> RagState:
+    return retrieve_node({**state, "conversation_type": "WELLNESS"})
+
+
+def retrieve_study_planner_node(state: RagState) -> RagState:
+    return retrieve_node({**state, "conversation_type": "STUDY_PLANNER"})
+
+
+def build_wellness_prompt_node(state: RagState) -> RagState:
+    return build_prompt_node({**state, "conversation_type": "WELLNESS"})
+
+
+def build_study_planner_prompt_node(state: RagState) -> RagState:
+    return build_prompt_node({**state, "conversation_type": "STUDY_PLANNER"})
+
+
+def _pipeline_nodes(conversation_type: str):
+    if conversation_type == "WELLNESS":
+        return retrieve_wellness_node, build_wellness_prompt_node
+    if conversation_type == "STUDY_PLANNER":
+        return retrieve_study_planner_node, build_study_planner_prompt_node
+    raise ValueError("Unsupported conversation type")
+
+
+def build_rag_graph(conversation_type: str = "WELLNESS"):
+    retrieve_pipeline, build_pipeline_prompt = _pipeline_nodes(conversation_type)
+
     graph = StateGraph(RagState)
-    graph.add_node("retrieve", retrieve_node)
-    graph.add_node("build_prompt", build_prompt_node)
+    graph.add_node(f"retrieve_{conversation_type.lower()}", retrieve_pipeline)
+    graph.add_node(f"build_{conversation_type.lower()}_prompt", build_pipeline_prompt)
     graph.add_node("generate", generate_node)
     graph.add_node("shrink_and_retry", shrink_and_retry_node)
 
-    graph.set_entry_point("retrieve")
-    graph.add_edge("retrieve", "build_prompt")
-    graph.add_edge("build_prompt", "generate")
+    retrieve_name = f"retrieve_{conversation_type.lower()}"
+    prompt_name = f"build_{conversation_type.lower()}_prompt"
+    graph.set_entry_point(retrieve_name)
+    graph.add_edge(retrieve_name, prompt_name)
+    graph.add_edge(prompt_name, "generate")
     graph.add_conditional_edges("generate", _route_after_generate, {"shrink_and_retry": "shrink_and_retry", END: END})
     graph.add_edge("shrink_and_retry", "generate")
     return graph.compile()
 
 
-rag_graph = build_rag_graph()
+wellness_graph = build_rag_graph("WELLNESS")
+study_planner_graph = build_rag_graph("STUDY_PLANNER")
+rag_graph = wellness_graph
+
+
+def get_rag_graph(conversation_type: str):
+    if conversation_type == "WELLNESS":
+        return wellness_graph
+    if conversation_type == "STUDY_PLANNER":
+        return study_planner_graph
+    raise ValueError("Unsupported conversation type")
 
 
 def compute_confidence(citations: list[dict[str, Any]], passing_count: int) -> dict[str, Any]:
@@ -245,9 +333,12 @@ def compute_confidence(citations: list[dict[str, Any]], passing_count: int) -> d
 
 async def stream_rag_ask(initial_state: RagState):
     yield {"event": "thinking", "data": {"phase": "retrieving_context"}}
-    retrieved = retrieve_node(initial_state)
+    conversation_type = initial_state.get("conversation_type", "WELLNESS")
+    retrieve_pipeline, build_pipeline_prompt = _pipeline_nodes(conversation_type)
+    initial_state = {**initial_state, "conversation_type": conversation_type}
+    retrieved = retrieve_pipeline(initial_state)
     state: RagState = {**initial_state, **retrieved}
-    prompt_state = build_prompt_node(state)
+    prompt_state = build_pipeline_prompt(state)
     state = {**state, **prompt_state}
 
     yield {"event": "thinking", "data": {"phase": "generating_response"}}
@@ -284,6 +375,7 @@ async def stream_rag_ask(initial_state: RagState):
         "event": "complete",
         "data": {
             "answer": accumulated,
+            "conversationType": state.get("conversation_type", "WELLNESS"),
             "confidence": confidence,
             "sources": state.get("citations", []),
             "model": state.get("model") or settings.groq_model,
