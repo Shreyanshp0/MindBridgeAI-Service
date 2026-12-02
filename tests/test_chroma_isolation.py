@@ -1,0 +1,108 @@
+import base64
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+os.environ.setdefault("SERVICE_API_KEY", "test-service-secret-value-32-characters")
+os.environ.setdefault("GROQ_API_KEY", "test-groq-key-not-used")
+
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
+
+from app.graph import rag_graph, retrieve_node
+from app.rag_store import ingest_document
+
+
+class FixedEmbeddings:
+    def embed_documents(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+    def embed_query(self, text):
+        return [1.0, 0.0]
+
+
+class FakeLLM:
+    async def ainvoke(self, messages):
+        return AIMessage(content="Grounded answer.", response_metadata={"token_usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}})
+
+
+class ChromaIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.store = Chroma(
+            collection_name=f"mindbridge_test_{uuid4().hex[:12]}",
+            embedding_function=FixedEmbeddings(),
+            persist_directory=self.tempdir.name,
+            collection_metadata={"hnsw:space": "cosine"},
+        )
+        with patch("app.rag_store.get_vector_store", return_value=self.store):
+            await self._ingest("shared-id", "global knowledge about photosynthesis", "global", "mindbridge")
+            await self._ingest("same-doc", "User A private study note", "user", "user-a")
+            await self._ingest("same-doc", "User B private study note", "user", "user-b")
+        self.store.add_documents([Document(
+            page_content="bad source metadata must not be shown",
+            metadata={"tenantType": "user", "tenantId": "user-a", "knowledgeScope": "private", "visibility": "private", "sourceType": "conversation", "documentId": "invalid"},
+        )], ids=["invalid-metadata-row"])
+
+    async def asyncTearDown(self):
+        self.tempdir.cleanup()
+
+    async def _ingest(self, document_id, content, tenant_type, tenant_id):
+        await ingest_document(
+            document_id=document_id,
+            tenant_type=tenant_type,
+            tenant_id=tenant_id,
+            filename="notes.txt",
+            mime_type="text/plain",
+            content_base64=base64.b64encode(content.encode()).decode(),
+        )
+
+    def _retrieve(self, user_id):
+        with patch("app.graph.get_vector_store", return_value=self.store):
+            return retrieve_node({"user_id": user_id, "question": "photosynthesis", "similarity_threshold": 0.5})
+
+    async def test_users_get_global_and_only_their_private_content_and_metadata(self):
+        result_a = self._retrieve("user-a")
+        result_b = self._retrieve("user-b")
+        text_a = "\n".join(chunk["text"] for chunk in result_a["chunks"])
+        text_b = "\n".join(chunk["text"] for chunk in result_b["chunks"])
+        self.assertIn("global knowledge", text_a)
+        self.assertIn("User A private", text_a)
+        self.assertNotIn("User B private", text_a)
+        self.assertNotIn("bad source metadata", text_a)
+        self.assertIn("global knowledge", text_b)
+        self.assertIn("User B private", text_b)
+        self.assertNotIn("User A private", text_b)
+        self.assertNotIn("tenantId", str(result_a["citations"]))
+
+    async def test_duplicate_replacement_is_scoped_to_one_tenant(self):
+        with patch("app.rag_store.get_vector_store", return_value=self.store):
+            await self._ingest("same-doc", "User A replacement note", "user", "user-a")
+        result_a = self._retrieve("user-a")
+        result_b = self._retrieve("user-b")
+        text_a = "\n".join(chunk["text"] for chunk in result_a["chunks"])
+        text_b = "\n".join(chunk["text"] for chunk in result_b["chunks"])
+        self.assertIn("User A replacement", text_a)
+        self.assertNotIn("User A private", text_a)
+        self.assertIn("User B private", text_b)
+
+    async def test_langgraph_pipeline_uses_real_chroma_and_mocked_llm(self):
+        with patch("app.graph.get_vector_store", return_value=self.store), patch("app.graph._make_llm", return_value=FakeLLM()), patch("app.graph.count_tokens", return_value=0):
+            result = await rag_graph.ainvoke({
+                "request_id": "graph-1", "user_id": "user-a", "question": "photosynthesis",
+                "recent_messages": [], "personal_context": {}, "model": "test-model",
+                "temperature": 0.2, "max_tokens": 64, "similarity_threshold": 0.5,
+                "candidate_limit": 10, "context_chunk_limit": 4,
+            })
+        self.assertEqual(result["answer"], "Grounded answer.")
+        source_ids = {source["documentId"] for source in result["citations"]}
+        self.assertIn("shared-id", source_ids)
+        self.assertIn("same-doc", source_ids)
+        self.assertEqual(result["usage"]["inputTokens"], 12)
+
+
+if __name__ == "__main__":
+    unittest.main()
