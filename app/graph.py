@@ -1,7 +1,10 @@
 import asyncio
 import heapq
+import json
 import random
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable, TypedDict
 
@@ -546,4 +549,103 @@ async def stream_rag_ask(initial_state: RagState):
             "contextTrimmed": bool(state.get("was_trimmed")),
             "retryAttempts": retry_attempts,
         },
+    }
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+async def generate_study_plan_json(payload: dict[str, Any]) -> dict[str, Any]:
+    today = datetime.now(timezone.utc).date().isoformat()
+    existing_subjects = payload.get("existingSubjects") or []
+    allowed_subject_ids = {s["id"] for s in existing_subjects if isinstance(s, dict) and s.get("id")}
+
+    system_prompt = (
+        "You are an evidence-based academic study planner. "
+        "Return ONLY a single valid JSON object (no markdown fences, no commentary) with exact keys: "
+        '"title" (string), "summary" (string), and "sessions" (non-empty array). '
+        "Each item in sessions must have: "
+        '"subjectId" (string from the supplied existingSubjects IDs, or null if general), '
+        '"title" (string), "description" (string), '
+        '"date" (YYYY-MM-DD, never earlier than today), '
+        '"startTime" (24h HH:MM), "endTime" (24h HH:MM), '
+        '"durationMinutes" (integer 1..1440), '
+        '"sessionType" ("FOCUS" | "SHORT_BREAK" | "LONG_BREAK"), '
+        '"priority" ("LOW" | "MEDIUM" | "HIGH"). '
+        "Use available data only; never invent deadlines, preferences, or clinical claims. "
+        "Respect availabilityContext, existing commitments, and recovery breaks."
+    )
+    user_prompt = json.dumps(
+        {
+            "today": today,
+            "studentRequirements": payload.get("studentRequirements", ""),
+            "existingSubjects": existing_subjects,
+            "availabilityContext": payload.get("availabilityContext", "Unavailable"),
+            "personalContext": payload.get("personalContext", {}),
+            "educationalSources": payload.get("educationalSources", []),
+        },
+        ensure_ascii=False,
+    )
+    state: RagState = {
+        "provider": settings.text_llm_provider,
+        "model": settings.text_llm_model,
+        "temperature": settings.ai_temperature,
+        "max_tokens": max(settings.ai_max_tokens, 1536),
+    }
+    resp, _used_model, _retries = await _invoke_with_retry(
+        state,
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
+    )
+    decoded = json.loads(_strip_json_fences(resp.content or ""))
+    if not isinstance(decoded, dict) or not isinstance(decoded.get("sessions"), list) or not decoded["sessions"]:
+        raise ValueError("AI service returned an invalid study plan structure")
+
+    normalized_sessions = []
+    for item in decoded["sessions"]:
+        if not isinstance(item, dict):
+            continue
+        subject_id = item.get("subjectId")
+        if subject_id not in allowed_subject_ids:
+            subject_id = None
+        session_date = str(item.get("date") or today)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", session_date) or session_date < today:
+            session_date = today
+        session_type = item.get("sessionType")
+        if session_type not in {"FOCUS", "SHORT_BREAK", "LONG_BREAK"}:
+            session_type = "FOCUS"
+        priority = item.get("priority")
+        if priority not in {"LOW", "MEDIUM", "HIGH"}:
+            priority = "MEDIUM"
+        session_entry: dict[str, Any] = {
+            "subjectId": subject_id,
+            "title": str(item.get("title") or "Study Session").strip()[:300] or "Study Session",
+            "description": str(item.get("description") or "")[:2000],
+            "date": session_date,
+            "sessionType": session_type,
+            "priority": priority,
+        }
+        start_time = item.get("startTime")
+        end_time = item.get("endTime")
+        if isinstance(start_time, str) and re.match(r"^([01]\d|2[0-3]):[0-5]\d$", start_time):
+            session_entry["startTime"] = start_time
+        if isinstance(end_time, str) and re.match(r"^([01]\d|2[0-3]):[0-5]\d$", end_time):
+            session_entry["endTime"] = end_time
+        duration = item.get("durationMinutes")
+        if isinstance(duration, int) and 1 <= duration <= 1440:
+            session_entry["durationMinutes"] = duration
+        normalized_sessions.append(session_entry)
+
+    if not normalized_sessions:
+        raise ValueError("AI service returned no valid study sessions")
+
+    return {
+        "requestId": payload.get("requestId"),
+        "title": str(decoded.get("title") or "Personalized Study Plan").strip()[:300] or "Personalized Study Plan",
+        "summary": str(decoded.get("summary") or "")[:4000],
+        "sessions": normalized_sessions,
     }

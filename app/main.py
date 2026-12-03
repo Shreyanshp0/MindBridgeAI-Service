@@ -3,7 +3,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
-from app.graph import compute_confidence, get_rag_graph, retrieve_node, stream_rag_ask
+from app.graph import compute_confidence, generate_study_plan_json, get_rag_graph, retrieve_node, stream_rag_ask
 from app.rag_store import (
     get_qdrant_client,
     get_vector_store,
@@ -123,6 +123,23 @@ class IngestRequest(BaseModel):
         if bool(self.storageUrl) == bool(self.contentBase64):
             raise ValueError("provide exactly one storageUrl or contentBase64")
         return self
+
+
+class StudyPlanSubject(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+
+
+class StudyPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    requestId: str = Field(min_length=1, max_length=100)
+    userId: str = Field(min_length=1, max_length=100)
+    studentRequirements: str = Field(min_length=1, max_length=5000)
+    existingSubjects: list[StudyPlanSubject] = Field(default_factory=list, max_length=100)
+    availabilityContext: str = Field(default="Unavailable", max_length=5000)
+    personalContext: dict[str, Any] = Field(default_factory=dict)
+    educationalSources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 async def require_service_key(x_service_api_key: str | None = Header(default=None)):
@@ -297,3 +314,20 @@ async def retrieve(req: RetrieveRequest, request: Request):
         "conversationType": req.conversationType,
         "sources": result["citations"],
     }
+
+
+@app.post("/v1/study_plan", dependencies=[Depends(require_service_key)])
+async def study_plan(req: StudyPlanRequest, request: Request):
+    try:
+        return await generate_study_plan_json(req.model_dump())
+    except (ValueError, json.JSONDecodeError) as exc:
+        log_failure("study_plan_invalid_output", request.state.request_id, exc)
+        raise HTTPException(status_code=502, detail="AI service returned an invalid study plan") from None
+    except Exception as exc:
+        log_failure("study_plan_failed", request.state.request_id, exc)
+        provider_status = getattr(exc, "status_code", None)
+        if provider_status == 429:
+            raise HTTPException(status_code=503, detail="AI service is busy. Please try again later.") from None
+        if provider_status == 408 or isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "timeout" in type(exc).__name__.lower():
+            raise HTTPException(status_code=504, detail="AI service timed out. Please try again.") from None
+        raise HTTPException(status_code=502, detail="AI service could not generate the study plan") from None

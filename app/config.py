@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     model_limits_json: str = Field(default_factory=_default_model_limits)
 
     # Embeddings and RAG
-    embedding_model: str = "intfloat/multilingual-e5-small"
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     sparse_model: str = "Qdrant/bm25"
     qdrant_url: str = ""
     qdrant_api_key: str = ""
